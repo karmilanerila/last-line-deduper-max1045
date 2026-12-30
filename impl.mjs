@@ -1,201 +1,235 @@
-// Last-Line Deduper: keep each distinct line at its last occurrence, in order.
-// Backward byte walk over the input; a line is kept iff not seen from the right.
-// Short lines (<=7 bytes) pack exactly into two int32 keys in an open-addressing
-// table; lines of <=2 bytes use a direct bitmap; longer lines use a hash table
-// with full byte verification against a copied pool (the input buffer is
-// compacted in place from the end, so stored offsets would be overwritten).
-// Tables grow by rehashing past 70% load, so any input size stays correct.
-// Benchmarked on the practice file against forward-scan and Set variants.
-import { readFileSync, writeFileSync, readdirSync } from "node:fs";
+// Last-Line Deduper rollback implementation (Node 22).
+// Backward byte scan with peek checks for short lines, packed-key
+// open-addressing tables for short lines, a bitmap for lines of
+// length <= 2, and DataView word hashing with byte-exact verify
+// for long lines. Kept lines are compacted in place from the end
+// of the buffer, so the output is a suffix of the input buffer and
+// no second large allocation is needed. Long-line table entries
+// point at the compacted copy, which later compactions never
+// overwrite, so verification stays valid for the whole run.
+import { readFileSync, writeFileSync, readdirSync, mkdirSync } from "node:fs";
+
+const LF = 10;
+const SENTINEL = 10; // content bytes are never LF, so LF pads keys safely
+
+function dedup(buf) {
+  const n = buf.length;
+  if (n === 0) return buf;
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+
+  // Bitmap for len 0, 1, 2: index = len==0 ? 0 : len==1 ? 1+b0 : 257+(b0<<8|b1)
+  const small = new Uint8Array(257 + 65536);
+
+  // Packed-key table for len 3..7: two int32 keys per slot.
+  let sCap = 1 << 19;
+  let sMask = sCap - 1;
+  let sTab = new Int32Array(sCap * 2);
+  let sCount = 0;
+
+  // Long-line table (len >= 8): compacted offset+1 and length per slot.
+  let lCap = 1 << 18;
+  let lMask = lCap - 1;
+  let lOff = new Int32Array(lCap);
+  let lLen = new Int32Array(lCap);
+  let lCount = 0;
+
+  function growShort() {
+    const old = sTab;
+    sCap <<= 1; sMask = sCap - 1;
+    sTab = new Int32Array(sCap * 2);
+    for (let i = 0; i < old.length; i += 2) {
+      const a = old[i], b = old[i + 1];
+      if (a === 0 && b === 0) continue;
+      let h = Math.imul(a ^ Math.imul(b, 0x9e3779b1), 2654435761);
+      h ^= h >>> 15;
+      h &= sMask;
+      while (sTab[h * 2] !== 0 || sTab[h * 2 + 1] !== 0) h = (h + 1) & sMask;
+      sTab[h * 2] = a; sTab[h * 2 + 1] = b;
+    }
+  }
+
+  function growLong() {
+    const oldOff = lOff, oldLen = lLen;
+    lCap <<= 1; lMask = lCap - 1;
+    lOff = new Int32Array(lCap); lLen = new Int32Array(lCap);
+    for (let i = 0; i < oldOff.length; i++) {
+      const off = oldOff[i];
+      if (off === 0) continue;
+      const len = oldLen[i], s = off - 1;
+      let h = longHash(s, s + len, len) & lMask;
+      while (lOff[h] !== 0) h = (h + 1) & lMask;
+      lOff[h] = off; lLen[h] = len;
+    }
+  }
+
+  function longHash(s, e, len) {
+    // Sample head, tail, and a word near the tail: in log-like
+    // lines the entropy sits near the end, while a mid-line word
+    // is often constant prefix and clusters the table badly.
+    let h = dv.getInt32(s) ^ Math.imul(dv.getInt32(e - 4), 0x9e3779b1);
+    h ^= Math.imul(dv.getInt32(len >= 12 ? e - 12 : s), 0x85ebca6b);
+    h ^= len * 0x27d4eb2f;
+    h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+    return h ^ (h >>> 16);
+  }
+
+  let w = n; // write cursor: kept output occupies buf[w..n]
+  let end = n; // current line is buf[start..end-1], buf[end-1] === LF
+
+  while (end > 0) {
+    const e = end - 1; // exclusive content end
+    // Peek backwards: most lines are short, so check the bytes just
+    // before the LF first instead of scanning the whole line.
+    // Probes must run in increasing distance: an LF further back
+    // may belong to an earlier line, and only the nearer probes
+    // failing proves the bytes between are content, not separators.
+    let len = -1;
+    if (e >= 1 && buf[e - 1] === LF) len = 0;
+    else if (e >= 2 && buf[e - 2] === LF) len = 1;
+    else if (e >= 3 && buf[e - 3] === LF) len = 2;
+    else if (e >= 4 && buf[e - 4] === LF) len = 3;
+    else if (e >= 5 && buf[e - 5] === LF) len = 4;
+    else if (e >= 6 && buf[e - 6] === LF) len = 5;
+    else if (e >= 7 && buf[e - 7] === LF) len = 6;
+    else if (e >= 8 && buf[e - 8] === LF) len = 7;
+    let start;
+    if (len >= 0) {
+      start = e - len;
+    } else if (e < 8) {
+      let s = e - 1;
+      while (s >= 0 && buf[s] !== LF) s--;
+      start = s + 1;
+      len = e - start;
+    } else {
+      let s = e - 8;
+      while (s >= 0 && buf[s] !== LF) s--;
+      start = s + 1;
+      len = e - start;
+    }
+
+    let keep = false;
+    let ra = 0, rb = 0; // packed registers, reused for the copy below
+    if (len <= 2) {
+      const idx = len === 0 ? 0 : len === 1 ? 1 + buf[start]
+        : 257 + ((buf[start] << 8) | buf[start + 1]);
+      if (small[idx] === 0) { small[idx] = 1; keep = true; }
+    } else if (len <= 7) {
+      // Pack content into two int32 keys, LF-sentinel padded.
+      let a = buf[start] | (buf[start + 1] << 8) | (buf[start + 2] << 16);
+      a |= (len > 3 ? buf[start + 3] : SENTINEL) << 24;
+      let b = (len > 4 ? buf[start + 4] : SENTINEL)
+        | ((len > 5 ? buf[start + 5] : SENTINEL) << 8)
+        | ((len > 6 ? buf[start + 6] : SENTINEL) << 16)
+        | (SENTINEL << 24);
+      a |= 0; b |= 0;
+      ra = a; rb = b;
+      let h = Math.imul(a ^ Math.imul(b, 0x9e3779b1), 2654435761);
+      h ^= h >>> 15;
+      h = (h & sMask) << 1;
+      const sMask2 = sMask << 1;
+      for (;;) {
+        const ta = sTab[h], tb = sTab[h + 1];
+        if (ta === 0 && tb === 0) {
+          sTab[h] = a; sTab[h + 1] = b;
+          keep = true;
+          if (++sCount > (sCap * 7) / 10) growShort();
+          break;
+        }
+        if (ta === a && tb === b) break;
+        h = (h + 2) & sMask2;
+      }
+    } else {
+      let h = longHash(start, e, len) & lMask;
+      for (;;) {
+        const off = lOff[h];
+        if (off === 0) {
+          lOff[h] = -1; lLen[h] = len;
+          keep = true;
+          w -= len + 1;
+          if (w !== start) {
+            // Copy word-wise descending: w >= start, and the gap
+            // is either 0 or at least the bytes already dropped,
+            // so descending words never clobber unread content
+            // when the gap is 0 or >= 4; fall back otherwise.
+            const gap = w - start;
+            if (gap >= 4) {
+              let i = len + 1;
+              while (i >= 4) { i -= 4; dv.setInt32(w + i, dv.getInt32(start + i)); }
+              while (i > 0) { i--; buf[w + i] = buf[start + i]; }
+            } else {
+              buf.copyWithin(w, start, end);
+            }
+          }
+          lOff[h] = w + 1;
+          if (++lCount > (lCap * 7) / 10) growLong();
+          break;
+        }
+        if (lLen[h] === len) {
+          const s = off - 1;
+          let same = true;
+          let i = 0;
+          const lim = len - 3;
+          while (i < lim) {
+            if (dv.getInt32(s + i) !== dv.getInt32(start + i)) { same = false; break; }
+            i += 4;
+          }
+          if (same) {
+            // Tail word overlaps the last compared bytes, which
+            // is fine: equality of the overlap is already known.
+            same = dv.getInt32(s + len - 4) === dv.getInt32(start + len - 4);
+          }
+          if (same) break;
+        }
+        h = (h + 1) & lMask;
+      }
+      end = start;
+      continue;
+    }
+
+    if (keep) {
+      w -= len + 1;
+      if (w !== start) {
+        // Write short lines straight from registers: a copyWithin
+        // call per kept line costs far more than the bytes moved.
+        if (len === 0) {
+          buf[w] = LF;
+        } else if (len === 1) {
+          const c0 = buf[start];
+          buf[w] = c0; buf[w + 1] = LF;
+        } else if (len === 2) {
+          const c0 = buf[start], c1 = buf[start + 1];
+          dv.setUint16(w, c0 | (c1 << 8), true);
+          buf[w + 2] = LF;
+        } else if (len === 7) {
+          // rb's top byte is the LF sentinel, exactly the byte
+          // that belongs at w+7, so both words write cleanly.
+          dv.setInt32(w, ra, true);
+          dv.setInt32(w + 4, rb, true);
+        } else if (len >= 4) {
+          dv.setInt32(w, ra, true);
+          if (len > 4) buf[w + 4] = rb;
+          if (len > 5) buf[w + 5] = rb >> 8;
+          buf[w + len] = LF;
+        } else {
+          buf[w] = ra; buf[w + 1] = ra >> 8; buf[w + 2] = ra >> 16;
+          buf[w + 3] = LF;
+        }
+      }
+    }
+    end = start;
+  }
+  return buf.subarray(w);
+}
 
 const argvIn = process.argv[2];
 const argvOut = process.argv[3];
-let inPath = argvIn;
-let outPath = argvOut;
-if (!inPath) {
-  const name = readdirSync("/input")[0];
-  inPath = "/input/" + name;
-  outPath = "/output/" + name.replace(/\.in$/, ".out");
-}
-const buf = readFileSync(inPath);
-const n = buf.length;
-const dv = new DataView(buf.buffer, buf.byteOffset, n);
-
-// Short-line table, interleaved [a, b] int32 pairs; b != 0 marks occupancy
-// because b carries (len + 1) << 24.
-let size = 1024;
-while (size < n / 8 && size < 4194304) size <<= 1;
-let mask = size - 1;
-let shift = 32 - Math.log2(size);
-let keys = new Int32Array(size * 2);
-let shortCount = 0;
-let shortLimit = size * 0.7;
-const small = new Uint8Array(65792);
-
-// Long-line table.
-let lsize = 1024;
-while (lsize < n / 32 && lsize < 2097152) lsize <<= 1;
-let lmask = lsize - 1;
-let lshift = 32 - Math.log2(lsize);
-let loff = new Int32Array(lsize);
-let llen = new Int32Array(lsize);
-let lhash = new Int32Array(lsize);
-let locc = new Uint8Array(lsize);
-let longCount = 0;
-let longLimit = lsize * 0.7;
-let pool = null;
-let poolPos = 0;
-
-function growShort() {
-  const old = keys;
-  size <<= 1;
-  shortLimit = size * 0.7;
-  mask = size - 1;
-  shift = 32 - Math.log2(size);
-  keys = new Int32Array(size * 2);
-  for (let i = 0; i < old.length; i += 2) {
-    const b = old[i + 1];
-    if (b === 0) continue;
-    const a = old[i];
-    let h = Math.imul(a ^ b, 2654435761) >>> shift;
-    while (keys[h * 2 + 1] !== 0) h = (h + 1) & mask;
-    keys[h * 2] = a;
-    keys[h * 2 + 1] = b;
+if (argvIn && argvOut) {
+  writeFileSync(argvOut, dedup(readFileSync(argvIn)));
+} else {
+  const files = readdirSync("/input").filter((f) => f.endsWith(".in"));
+  mkdirSync("/output", { recursive: true });
+  for (const f of files) {
+    const out = dedup(readFileSync("/input/" + f));
+    writeFileSync("/output/" + f.slice(0, -3) + ".out", out);
   }
 }
-
-function growLong() {
-  const oOff = loff, oLen = llen, oHash = lhash, oOcc = locc;
-  lsize <<= 1;
-  longLimit = lsize * 0.7;
-  lmask = lsize - 1;
-  lshift = 32 - Math.log2(lsize);
-  loff = new Int32Array(lsize);
-  llen = new Int32Array(lsize);
-  lhash = new Int32Array(lsize);
-  locc = new Uint8Array(lsize);
-  for (let i = 0; i < oOcc.length; i++) {
-    if (!oOcc[i]) continue;
-    let h = oHash[i] >>> lshift;
-    while (locc[h]) h = (h + 1) & lmask;
-    locc[h] = 1;
-    loff[h] = oOff[i];
-    llen[h] = oLen[i];
-    lhash[h] = oHash[i];
-  }
-}
-
-let dest = n;
-let end = n - 1; // index of the LF ending the current line
-while (end >= 0) {
-  let start, len;
-  if (end >= 8) {
-    if (buf[end - 1] === 10) len = 0;
-    else if (buf[end - 2] === 10) len = 1;
-    else if (buf[end - 3] === 10) len = 2;
-    else if (buf[end - 4] === 10) len = 3;
-    else if (buf[end - 5] === 10) len = 4;
-    else if (buf[end - 6] === 10) len = 5;
-    else if (buf[end - 7] === 10) len = 6;
-    else if (buf[end - 8] === 10) len = 7;
-    else {
-      start = end - 9;
-      while (start >= 0 && buf[start] !== 10) start--;
-      start++;
-      len = end - start;
-    }
-    if (len <= 7) start = end - len;
-  } else {
-    start = end - 1;
-    while (start >= 0 && buf[start] !== 10) start--;
-    start++;
-    len = end - start;
-  }
-  let isNew;
-  let a = 0, b = 0;
-  if (len <= 2) {
-    const idx = len === 0 ? 0 : len === 1 ? 1 + buf[start] : 257 + ((buf[start] << 8) | buf[start + 1]);
-    isNew = !small[idx];
-    small[idx] = 1;
-  } else if (len <= 7) {
-    if (start + 8 <= n) {
-      a = dv.getInt32(start, true);
-      if (len === 3) a &= 16777215;
-      b = ((len + 1) << 24) | (len > 4 ? dv.getUint32(start + 4, true) & (len === 5 ? 255 : len === 6 ? 65535 : 16777215) : 0);
-    } else {
-      a = buf[start] | (buf[start + 1] << 8) | (buf[start + 2] << 16);
-      b = (len + 1) << 24;
-      if (len > 3) a |= buf[start + 3] << 24;
-      if (len > 4) b |= buf[start + 4];
-      if (len > 5) b |= buf[start + 5] << 8;
-      if (len > 6) b |= buf[start + 6] << 16;
-    }
-    let h = Math.imul(a ^ b, 2654435761) >>> shift;
-    while (true) {
-      const i = h << 1;
-      if (keys[i + 1] === 0) {
-        keys[i] = a;
-        keys[i + 1] = b;
-        isNew = true;
-        if (++shortCount > shortLimit) growShort();
-        break;
-      }
-      if (keys[i] === a && keys[i + 1] === b) {
-        isNew = false;
-        break;
-      }
-      h = (h + 1) & mask;
-    }
-  } else {
-    let hash = len | 0;
-    let i = start;
-    for (; i + 4 <= end; i += 4) hash = Math.imul(hash ^ dv.getInt32(i, true), 2654435761);
-    if (i < end) hash = Math.imul(hash ^ dv.getInt32(end - 4, true), 2654435761);
-    let h = hash >>> lshift;
-    while (true) {
-      if (!locc[h]) {
-        locc[h] = 1;
-        llen[h] = len;
-        lhash[h] = hash;
-        loff[h] = dest - len - 1;
-        isNew = true;
-        if (++longCount > longLimit) growLong();
-        break;
-      }
-      if (lhash[h] === hash && llen[h] === len) {
-        let eq = true;
-        const o = loff[h];
-        let i = 0;
-        for (; i + 4 <= len; i += 4) {
-          if (dv.getInt32(o + i, true) !== dv.getInt32(start + i, true)) { eq = false; break; }
-        }
-        if (eq && i < len && dv.getInt32(o + len - 4, true) !== dv.getInt32(start + len - 4, true)) eq = false;
-        if (eq) {
-          isNew = false;
-          break;
-        }
-      }
-      h = (h + 1) & lmask;
-    }
-  }
-  if (isNew) {
-    dest -= len + 1;
-    if (len === 2) { buf[dest+2]=10; buf[dest+1]=buf[start+1]; buf[dest]=buf[start]; }
-    else if (len >= 3 && len <= 7) {
-      dv.setInt32(dest, a, true);
-      if (len > 4) buf[dest+4] = b & 255;
-      if (len > 5) buf[dest+5] = (b >> 8) & 255;
-      if (len > 6) buf[dest+6] = (b >> 16) & 255;
-      buf[dest+len] = 10;
-    }
-    else if (len > 7 && (start - dest === 0 || start - dest >= 8)) {
-      for (let i = len - 4; i > 0; i -= 4) dv.setInt32(dest + i, dv.getInt32(start + i, true), true);
-      dv.setInt32(dest, dv.getInt32(start, true), true);
-      buf[dest + len] = 10;
-    }
-    else for (let i = len; i >= 0; i--) buf[dest + i] = buf[start + i];
-  }
-  if (start === 0) break;
-  end = start - 1;
-}
-writeFileSync(outPath, buf.subarray(dest));
